@@ -21,14 +21,30 @@ function code() {
   return crypto.randomBytes(3).toString('hex').toUpperCase();
 }
 function leave(ws) {
-  const room = rooms.get(ws.roomCode);
+  const id = ws.roomCode;
+  const room = rooms.get(id);
+  ws.roomCode = null;
   if (!room) return;
   room.delete(ws);
   for (const peer of room) send(peer, {type:'peer', connected:false});
-  if (!room.size) rooms.delete(ws.roomCode);
-  ws.roomCode = null;
+  // Пустую комнату держим 2 минуты: телефон мог просто свернуть вкладку и сейчас переподключится
+  if (!room.size) {
+    clearTimeout(room.timer);
+    room.timer = setTimeout(() => { if (rooms.get(id) === room && !room.size) rooms.delete(id); }, 120000);
+  }
 }
+// Пинг раз в 25 с: Render режет «тихие» соединения, а мёртвые сокеты надо вычищать
+const beat = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (ws.isAlive === false) { ws.terminate(); continue; }
+    ws.isAlive = false;
+    try { ws.ping(); } catch {}
+  }
+}, 25000);
+wss.on('close', () => clearInterval(beat));
 wss.on('connection', ws => {
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
   ws.on('message', raw => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return; }
@@ -46,9 +62,16 @@ wss.on('connection', ws => {
       if (!room) return send(ws, {type:'error', message:'Комната не найдена'});
       if (room.size >= 2) return send(ws, {type:'error', message:'В комнате уже 2 игрока'});
       if (ws.roomCode) leave(ws);
+      clearTimeout(room.timer);
       room.add(ws); ws.roomCode = id;
       send(ws, {type:'joined', code:id, role:'guest'});
+      if (room.size > 1) send(ws, {type:'peer', connected:true});
       for (const peer of room) if (peer !== ws) send(peer, {type:'peer', connected:true});
+      return;
+    }
+    if (msg.type === 'mob' && ws.roomCode && Number.isInteger(msg.id) && Number.isFinite(msg.hp)) {
+      const room = rooms.get(ws.roomCode);
+      if (room) for (const peer of room) if (peer !== ws) send(peer, {type:'mob', id:msg.id, hp:msg.hp});
       return;
     }
     if (msg.type === 'state' && ws.roomCode) {
@@ -57,7 +80,7 @@ wss.on('connection', ws => {
       const state = msg.state || {};
       // Только безопасные числовые координаты/показатели, без пересылки произвольных данных.
       const clean = {};
-      for (const k of ['x','y','dir','floor','hp'])
+      for (const k of ['x','y','dir','floor','hp','sw','mv','cl'])
         if (Number.isFinite(state[k])) clean[k] = state[k];
       for (const peer of room) if (peer !== ws) send(peer, {type:'state', state:clean});
     }
